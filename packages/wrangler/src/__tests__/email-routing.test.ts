@@ -426,7 +426,9 @@ describe("email routing commands", () => {
 
 			expect(std.out).toContain("rule-id-1");
 			expect(std.out).toContain("Catch-all rule:");
-			expect(std.out).toContain("wrangler email routing rules get catch-all");
+			expect(std.out).toContain(
+				"wrangler email routing rules get example.com catch-all"
+			);
 		});
 	});
 
