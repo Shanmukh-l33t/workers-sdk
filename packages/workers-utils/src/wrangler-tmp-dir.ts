@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { onExit } from "signal-exit";
@@ -36,7 +37,7 @@ const STALE_WRANGLER_TMP_DIR_MS = 24 * 60 * 60 * 1000;
 const sweptTmpRoots = new Set<string>();
 
 /**
- * Suffix of the sibling file that records the PID of the process owning a
+ * Suffix of the sibling file that records the PID (and start token) of the process owning a
  * temporary directory. The directory name itself is unchanged, because it can
  * appear in user-facing output such as the startup profile path.
  */
@@ -50,14 +51,65 @@ function ownerFilePath(dirPath: string): string {
 }
 
 /**
- * Reads the PID of the process that owns a temporary directory. Returns
- * `undefined` for directories without a valid owner file, such as those made
- * by older versions of wrangler.
+ * Returns a token that identifies one incarnation of the process with the
+ * given ID: its start time as reported by the OS. A reused PID gets a
+ * different token. Returns `undefined` when it cannot be determined.
+ *
+ * shortcut: Windows is not supported, so liveness there stays PID-only; upgrade
+ * by querying the process creation time if PID reuse is reported on Windows.
  */
-function readOwnerPid(dirPath: string): number | undefined {
+function getProcessStartToken(pid: number): string | undefined {
 	try {
-		const pid = Number(fs.readFileSync(ownerFilePath(dirPath), "utf8").trim());
-		return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+		if (process.platform === "linux") {
+			// Field 22 is the start time; the command name (field 2) may contain
+			// spaces, so count fields from after its closing parenthesis.
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || undefined;
+		}
+		if (process.platform !== "win32") {
+			return (
+				execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+					timeout: 2000,
+				}).trim() || undefined
+			);
+		}
+	} catch {
+		/* the process is gone or the lookup is unavailable */
+	}
+	return undefined;
+}
+
+let ownStartToken: string | undefined | null = null;
+
+/**
+ * The content of the owner file for this process: `<pid>` followed by
+ * `:<start token>` when the token is available.
+ */
+function ownerRecord(): string {
+	ownStartToken =
+		ownStartToken === null ? getProcessStartToken(process.pid) : ownStartToken;
+	return ownStartToken
+		? `${process.pid}:${ownStartToken}`
+		: String(process.pid);
+}
+
+/**
+ * Reads the owner of a temporary directory. Returns `undefined` for
+ * directories without a valid owner file, such as those made by older
+ * versions of wrangler. `token` is missing for owner files without one.
+ */
+function readOwner(
+	dirPath: string
+): { pid: number; token: string | undefined } | undefined {
+	try {
+		const content = fs.readFileSync(ownerFilePath(dirPath), "utf8").trim();
+		const sep = content.indexOf(":");
+		const pid = Number(sep === -1 ? content : content.slice(0, sep));
+		return Number.isInteger(pid) && pid > 0
+			? { pid, token: sep === -1 ? undefined : content.slice(sep + 1) }
+			: undefined;
 	} catch {
 		return undefined;
 	}
@@ -74,6 +126,22 @@ function isProcessAlive(pid: number): boolean {
 	} catch (err) {
 		return (err as NodeJS.ErrnoException).code === "EPERM";
 	}
+}
+
+/**
+ * Whether the recorded owner is still the same running process. A reused PID
+ * has a different start token, so it is not the owner. If either token is
+ * unknown the PID alone decides.
+ */
+function isLiveOwner(owner: {
+	pid: number;
+	token: string | undefined;
+}): boolean {
+	if (!isProcessAlive(owner.pid)) {
+		return false;
+	}
+	const current = owner.token ? getProcessStartToken(owner.pid) : undefined;
+	return current === undefined || current === owner.token;
 }
 
 /**
@@ -115,8 +183,8 @@ export function sweepStaleWranglerTmpDirs(tmpRoot: string): void {
 		// An idle session's directory keeps an old mtime while it is still in
 		// use, so a live owner must be checked before the age.
 		const entryPath = path.join(tmpRoot, entry.name);
-		const ownerPid = readOwnerPid(entryPath);
-		if (ownerPid !== undefined && isProcessAlive(ownerPid)) {
+		const owner = readOwner(entryPath);
+		if (owner !== undefined && isLiveOwner(owner)) {
 			continue;
 		}
 		try {
@@ -160,7 +228,7 @@ export function getWranglerTmpDir(
 	const tmpPrefix = path.join(tmpRoot, `${prefix}-`);
 	const tmpDir = fs.realpathSync(fs.mkdtempSync(tmpPrefix));
 	// Record the owner so the startup sweep skips this directory while we run.
-	fs.writeFileSync(ownerFilePath(tmpDir), String(process.pid));
+	fs.writeFileSync(ownerFilePath(tmpDir), ownerRecord());
 
 	const cleanupDir = () => {
 		if (cleanup) {

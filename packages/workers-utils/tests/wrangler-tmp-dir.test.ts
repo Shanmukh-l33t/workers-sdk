@@ -5,6 +5,7 @@ import { describe, it } from "vitest";
 import { runInTempDir } from "../src/test-helpers";
 import {
 	getWranglerHiddenDirPath,
+	getWranglerTmpDir,
 	sweepStaleWranglerTmpDirs,
 } from "../src/wrangler-tmp-dir";
 
@@ -81,6 +82,39 @@ describe("sweepStaleWranglerTmpDirs()", () => {
 
 		expect(fs.existsSync(dead)).toBe(false);
 		expect(fs.existsSync(`${dead}.pid`)).toBe(false);
+	});
+
+	it("removes stale dirs whose owner PID was reused by another process", ({
+		expect,
+	}) => {
+		const tmpRoot = path.join(process.cwd(), ".wrangler", "tmp");
+		fs.mkdirSync(tmpRoot, { recursive: true });
+		const reused = path.join(tmpRoot, "dev-reused");
+		fs.mkdirSync(reused);
+		// This process is alive, but the recorded start token is from another one.
+		fs.writeFileSync(`${reused}.pid`, `${process.pid}:not-this-process`);
+		ageDir(reused, 2 * 24 * 60 * 60 * 1000);
+
+		sweepStaleWranglerTmpDirs(tmpRoot);
+
+		expect(fs.existsSync(reused)).toBe(false);
+		expect(fs.existsSync(`${reused}.pid`)).toBe(false);
+	});
+
+	it("keeps stale-looking dirs owned by a live process with a matching token", ({
+		expect,
+	}) => {
+		const tmpRoot = path.join(process.cwd(), ".wrangler", "tmp");
+		fs.mkdirSync(tmpRoot, { recursive: true });
+		const dir = getWranglerTmpDir(process.cwd(), "dev");
+		const record = fs.readFileSync(`${dir.path}.pid`, "utf8");
+		expect(record.startsWith(`${process.pid}`)).toBe(true);
+		ageDir(dir.path, 2 * 24 * 60 * 60 * 1000);
+
+		sweepStaleWranglerTmpDirs(tmpRoot);
+
+		expect(fs.existsSync(dir.path)).toBe(true);
+		dir.remove();
 	});
 
 	it("removes owner files whose directory no longer exists", ({ expect }) => {
