@@ -22,6 +22,11 @@ import { logger } from "./logger";
 import * as metrics from "./metrics";
 import { requireAuth } from "./user";
 import { getScriptName } from "./utils/getScriptName";
+import {
+	deleteWorkflow,
+	findWorkerWorkflows,
+	type WorkerWorkflow,
+} from "./workflows/worker-workflows";
 import type { ComplianceConfig } from "@cloudflare/workers-utils";
 import type { Config } from "@cloudflare/workers-utils/config";
 
@@ -169,6 +174,11 @@ export const deleteCommand = createCommand({
 				accountId,
 				scriptName
 			);
+			const workflows = await tryFindWorkerWorkflows(
+				config,
+				accountId,
+				scriptName
+			);
 
 			await fetchResult(
 				config,
@@ -187,6 +197,13 @@ export const deleteCommand = createCommand({
 				await handleContainerApplications(
 					scriptName,
 					containerApplications,
+					Boolean(args.force)
+				);
+				await handleWorkflows(
+					config,
+					accountId,
+					scriptName,
+					workflows,
 					Boolean(args.force)
 				);
 			}
@@ -283,6 +300,97 @@ async function handleContainerApplications(
 			deleted === 1
 				? "Deleted 1 Container application. Its instances may take a while to shut down."
 				: `Deleted ${deleted} Container applications. Their instances may take a while to shut down.`
+		);
+	}
+}
+
+/**
+ * Look up the Worker's Workflows without ever failing the delete.
+ *
+ * A Worker without Workflows has nothing to report. A lookup that is not
+ * permitted is stated rather than leaving the user to discover the leftovers.
+ */
+async function tryFindWorkerWorkflows(
+	config: Config,
+	accountId: string,
+	scriptName: string
+): Promise<WorkerWorkflow[]> {
+	try {
+		return await findWorkerWorkflows(config, accountId, scriptName);
+	} catch (error) {
+		logger.warn(
+			`Could not check whether "${scriptName}" owns any Workflows: ${
+				error instanceof Error ? error.message : String(error)
+			}\nIf it deployed any, they will remain on the account after this delete.`
+		);
+		return [];
+	}
+}
+
+/**
+ * Remove the Workflows that `wrangler deploy` created alongside the Worker.
+ * Deleting the Worker leaves them on the account, so either offer to delete
+ * them or, when `--force` skips prompts, name what is still there.
+ *
+ * Failures here are reported rather than thrown: the Worker is already gone
+ * at this point, so aborting would only hide the rest of the cleanup.
+ */
+async function handleWorkflows(
+	config: Config,
+	accountId: string,
+	scriptName: string,
+	workflows: WorkerWorkflow[],
+	force: boolean
+): Promise<void> {
+	if (workflows.length === 0) {
+		return;
+	}
+
+	const count = workflows.length;
+	const noun = count === 1 ? "Workflow" : "Workflows";
+	const pronoun = count === 1 ? "it" : "them";
+	const verb = count === 1 ? "remains" : "remain";
+	const summary = workflows.map((workflow) => `- ${workflow.name}`).join("\n");
+
+	if (force || isNonInteractiveOrCI()) {
+		logger.warn(
+			`${scriptName} owned ${count} ${noun}, which ${verb} on the account now that the Worker is gone:\n${summary}\n\nDelete ${pronoun} with: wrangler workflows delete <name>`
+		);
+		return;
+	}
+
+	const alsoDelete = await confirm(
+		`${scriptName} also created ${count} ${noun}, which will remain on the account after the Worker is deleted:\n${summary}\n\nDelete ${pronoun} as well?`,
+		{ defaultValue: false }
+	);
+	if (!alsoDelete) {
+		logger.warn(
+			`Left ${count} ${noun} on the account. Delete ${pronoun} with: wrangler workflows delete <name>`
+		);
+		return;
+	}
+
+	let deleted = 0;
+	for (const workflow of workflows) {
+		try {
+			await deleteWorkflow(config, accountId, workflow.name);
+			deleted++;
+			logger.log(`🗑️ Deleted Workflow "${workflow.name}"`);
+		} catch (error) {
+			// One failure must not hide the remaining Workflows, and the Worker
+			// is already gone, so report and carry on.
+			logger.warn(
+				`Could not delete Workflow "${workflow.name}": ${
+					error instanceof Error ? error.message : String(error)
+				}`
+			);
+		}
+	}
+	if (deleted > 0) {
+		logger.log(
+			deleted === 1
+				? "Deleted 1 Workflow. Its instances may take a few minutes to terminate."
+				: `Deleted ${deleted} Workflows. Their instances may take a few minutes to terminate.`
 		);
 	}
 }

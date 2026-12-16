@@ -34,6 +34,19 @@ describe("delete", () => {
 				})
 			)
 		);
+		// Workflows owned by the Worker are discovered through the account's
+		// Workflow list. A Worker without any owns none, which is the default
+		// for the tests that are not about Workflows.
+		msw.use(
+			http.get("*/accounts/:accountId/workflows", () =>
+				HttpResponse.json({
+					success: true,
+					errors: [],
+					messages: [],
+					result: [],
+				})
+			)
+		);
 	});
 	const std = mockConsoleMethods();
 
