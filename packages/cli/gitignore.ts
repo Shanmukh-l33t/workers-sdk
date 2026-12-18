@@ -42,11 +42,11 @@ export const PROJECT_ROOT_ASSETS_IGNORE_ENTRIES = [
  * Wrangler ones. An existing or queued entry without a trailing slash also
  * covers the corresponding non-negated directory-only entry. This checks for
  * existing rules rather than evaluating them, so later exceptions still apply.
- * @param options.requireEnvWildcard When `true`, only an existing `.env*` line
- * counts as covering environment files. Narrower patterns such as `.env` or
- * `.env.local` would leave other variants (for example `.env.production`)
- * unmatched, which matters for ignore files that keep files from being
- * published rather than from being committed.
+ * @param options.requireEnvWildcard When `true`, only an existing `.env*` or
+ * `.dev.vars*` line counts as covering environment files. Narrower patterns
+ * such as `.env` or `.env.local` would leave other variants (for example
+ * `.env.production`) unmatched, which matters for ignore files that keep
+ * files from being published rather than from being committed.
  */
 export function maybeAppendWranglerToGitIgnoreLikeFile(
 	filePath: string,
@@ -74,8 +74,25 @@ export function maybeAppendWranglerToGitIgnoreLikeFile(
 		wranglerGitIgnoreFilesToAdd.push(".wrangler");
 	}
 
+	/**
+	 * We check for the following type of occurrences:
+	 *
+	 * ```
+	 * .dev.vars
+	 * .dev.vars*
+	 * .dev.vars.<local|production|staging|...>
+	 * .dev.vars*.<local|production|staging|...>
+	 * ```
+	 *
+	 * Any of these may alone on a line or be followed by a space and a trailing comment.
+	 *
+	 * With `requireEnvWildcard`, only an unanchored `.dev.vars*` line counts, since
+	 * `/.dev.vars*` would leave `.dev.vars` files in subdirectories unmatched.
+	 */
 	const hasDotDevDotVars = existingGitIgnoreContent.match(
-		/^\/?\.dev\.vars\*(\s|$)/m
+		requireEnvWildcard
+			? /^\.dev\.vars\*(\s|$)/m
+			: /^\/?\.dev\.vars\*?(\..*?)?(\s|$)/m
 	);
 	if (!hasDotDevDotVars) {
 		wranglerGitIgnoreFilesToAdd.push(".dev.vars*");

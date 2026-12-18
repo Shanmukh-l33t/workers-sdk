@@ -247,15 +247,15 @@ describe("maybeAppendWranglerToGitIgnoreLikeFile", () => {
 		`);
 	});
 
-	test("should add the wildcard .dev.vars* entry even if a .dev.vars is already included", ({
+	test("should not add the .dev.vars entries if some form of .dev.vars entries are already included", ({
 		expect,
 	}) => {
 		mockIgnoreFile(
 			"my-project/.gitignore",
 			`
-      node_modules
 			.dev.vars
-      .vscode
+			.dev.vars.*
+			!.dev.vars.example
 			`
 		);
 		maybeAppendWranglerToGitIgnoreLikeFile("my-project/.gitignore");
@@ -267,14 +267,34 @@ describe("maybeAppendWranglerToGitIgnoreLikeFile", () => {
 			    "
 			# wrangler files
 			.wrangler
-			.dev.vars*
-			!.dev.vars.example
 			.env*
 			!.env.example
 			",
 			  ],
 			]
 		`);
+	});
+
+	test("should not add .dev.vars* after an existing !.dev.vars.example exception", ({
+		expect,
+	}) => {
+		mockIgnoreFile(
+			"my-project/.gitignore",
+			`
+	      .env
+	      .env.*
+	      !.env.example
+	      .dev.vars
+	      .dev.vars.*
+	      !.dev.vars.example
+	      .wrangler
+	      node_modules
+	      dist/
+	      `
+		);
+		maybeAppendWranglerToGitIgnoreLikeFile("my-project/.gitignore");
+
+		expect(appendFileSyncMock).not.toHaveBeenCalled();
 	});
 
 	test("should not add the .env entries if some form of .env entries are already included", ({
