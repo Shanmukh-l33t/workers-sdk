@@ -10,12 +10,15 @@ import workerdPath from "workerd";
 import { z } from "zod";
 import { SERVICE_LOOPBACK, SOCKET_ENTRY } from "../plugins";
 import { MiniflareCoreError } from "../shared";
+import { createLogPipes } from "./log-pipes";
 import {
 	handleStructuredLogsFromStream,
 	parseAddressInUse,
 } from "./structured-logs";
 import type { Awaitable } from "../workers";
+import type { LogPipes } from "./log-pipes";
 import type { AddressInUse, StructuredLogsHandler } from "./structured-logs";
+import type { StdioOptions } from "node:child_process";
 import type { Abortable } from "node:events";
 
 const ControlMessageSchema = z.discriminatedUnion("event", [
@@ -256,6 +259,7 @@ class StartupLogBuffer {
 export class Runtime {
 	#process?: childProcess.ChildProcess;
 	#processExitPromise?: Promise<void>;
+	#logPipes?: LogPipes;
 
 	async updateConfig(
 		configBuffer: Buffer,
@@ -279,27 +283,56 @@ export class Runtime {
 		// parent has no console (e.g. a detached/backgrounded Node process).
 		// Without it, Windows allocates a new console for workerd.exe, and on
 		// Windows 11 that is hosted by a visible, focus-stealing Terminal window.
-		const runtimeProcess = childProcess.spawn(command, args, {
-			stdio: ["pipe", "pipe", "pipe", "pipe"],
-			windowsHide: true,
-			env: {
-				...process.env,
-				TZ: "UTC",
-				FORCE_COLOR,
-				...options.runtimeEnv,
-			},
-		});
+		// shortcut: Windows keeps reading the pipes on the main thread, since
+		// passing sockets as stdio is only exercised on POSIX; upgrade if the
+		// deadlock is reported on Windows.
+		const logPipes =
+			process.platform === "win32" ? undefined : await createLogPipes();
+		const stdio: StdioOptions =
+			logPipes === undefined
+				? ["pipe", "pipe", "pipe", "pipe"]
+				: ["pipe", logPipes.stdout, logPipes.stderr, "pipe"];
+		let runtimeProcess: childProcess.ChildProcess;
+		try {
+			runtimeProcess = childProcess.spawn(command, args, {
+				stdio,
+				windowsHide: true,
+				env: {
+					...process.env,
+					TZ: "UTC",
+					FORCE_COLOR,
+					...options.runtimeEnv,
+				},
+			});
+		} catch (error) {
+			logPipes?.close();
+			throw error;
+		}
+		// `spawn()` leaves `stdout`/`stderr` null when given streams, so any
+		// other value means a mocked `spawn()` replaced the stdio.
+		let usedLogPipes: LogPipes | undefined;
+		if (logPipes !== undefined) {
+			if (runtimeProcess.stdout === null && runtimeProcess.stderr === null) {
+				usedLogPipes = logPipes;
+				// The child holds duplicates of the sockets. Closing the parent's
+				// ends lets the reader see EOF once the child exits.
+				logPipes.stdout.destroy();
+				logPipes.stderr.destroy();
+			} else {
+				logPipes.close();
+			}
+		}
 		const startupLogBuffer = new StartupLogBuffer();
 		this.#process = runtimeProcess;
+		this.#logPipes = usedLogPipes;
 		const processExitPromise = waitForExit(runtimeProcess);
 		this.#processExitPromise = processExitPromise;
 
-		const stdoutStream = runtimeProcess.stdout.pipe(
-			startupLogBuffer.stdoutStream
-		);
-		const stderrStream = runtimeProcess.stderr.pipe(
-			startupLogBuffer.stderrStream
-		);
+		const stdoutSource = usedLogPipes?.output.stdout ?? runtimeProcess.stdout;
+		const stderrSource = usedLogPipes?.output.stderr ?? runtimeProcess.stderr;
+		assert(stdoutSource !== null && stderrSource !== null);
+		const stdoutStream = stdoutSource.pipe(startupLogBuffer.stdoutStream);
+		const stderrStream = stderrSource.pipe(startupLogBuffer.stderrStream);
 
 		const structuredLogsHandler =
 			options.handleStructuredLogs ?? defaultStructuredLogsHandler;
@@ -310,9 +343,11 @@ export class Runtime {
 		assert(controlPipe instanceof Readable);
 
 		// 3. Write config, and wait for writing to finish
-		runtimeProcess.stdin.write(configBuffer);
-		runtimeProcess.stdin.end();
-		await once(runtimeProcess.stdin, "finish");
+		const runtimeStdin = runtimeProcess.stdin;
+		assert(runtimeStdin !== null);
+		runtimeStdin.write(configBuffer);
+		runtimeStdin.end();
+		await once(runtimeStdin, "finish");
 
 		// 4. Wait for sockets to start listening, racing against the process
 		// exiting early. If workerd exits before all required sockets report
@@ -366,6 +401,8 @@ export class Runtime {
 		startupLogBuffer.stopBuffering();
 
 		if (ports === undefined && !abortSignal.aborted) {
+			// Output relayed from the reader thread may still be in flight.
+			await usedLogPipes?.drained;
 			startupLogBuffer.handleStartupFailure({
 				[SOCKET_ENTRY]: options.entryAddress,
 			});
@@ -393,6 +430,8 @@ export class Runtime {
 
 	dispose(): Awaitable<void> {
 		const runtimeProcess = this.#process;
+		this.#logPipes?.close();
+		this.#logPipes = undefined;
 		if (runtimeProcess === undefined) {
 			return;
 		}
