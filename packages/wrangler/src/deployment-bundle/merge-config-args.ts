@@ -236,19 +236,23 @@ export async function mergeBuildOutputProps(config: Config): Promise<{
 	buildProps: BuildProps | undefined;
 	assetsOptions: AssetsOptions | undefined;
 }> {
+	// Assets-only builds have no entry to build, so validate the directory now.
+	const isAssetsOnly = config.assets !== undefined && config.main === undefined;
+	if (isAssetsOnly) {
+		const assetsOptions = getAssetsOptions({
+			args: { assets: undefined },
+			config,
+		});
+		return { buildProps: undefined, assetsOptions };
+	}
+
+	// Run the custom build command before checking that the assets directory
+	// exists, since the command may be what creates it.
+	const entry = await getEntry({}, config, "deploy");
 	const assetsOptions = getAssetsOptions({
 		args: { assets: undefined },
 		config,
 	});
-	const isAssetsOnly =
-		assetsOptions !== undefined &&
-		assetsOptions.routerConfig.has_user_worker === false;
-
-	if (isAssetsOnly) {
-		return { buildProps: undefined, assetsOptions };
-	}
-
-	const entry = await getEntry({}, config, "deploy");
 	const buildProps: BuildProps = {
 		entry,
 		name: config.name,

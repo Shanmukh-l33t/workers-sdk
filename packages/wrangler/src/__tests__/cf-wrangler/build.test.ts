@@ -92,4 +92,62 @@ describe("cf-wrangler build", () => {
 		);
 		expect(fs.existsSync(path.join(assetsDir, ".cloudflare"))).toBe(false);
 	});
+
+	it("runs the custom build command before validating the assets directory", async ({
+		expect,
+	}) => {
+		await seed({
+			"cloudflare.config.ts": `export default {
+				worker: {
+					name: "cf-wrangler-assets-build-worker",
+					compatibilityDate: "2026-05-18",
+					entrypoint: "./src/index.js",
+				},
+			};`,
+			"wrangler.config.ts": `export default {
+				assetsDirectory: "dist/public",
+				build: {
+					command: "mkdir -p dist/public && echo hello > dist/public/index.html",
+				},
+			};`,
+			"src/index.js": `export default {
+				async fetch() { return new Response("hello"); }
+			};`,
+		});
+
+		const exitCode = await runCfWranglerBuild({});
+		const assetsDir = path.resolve(
+			".cloudflare/output/v1/workers/default/assets"
+		);
+
+		expect(exitCode).toBe(0);
+		expect(
+			fs.readFileSync(path.join(assetsDir, "index.html"), "utf8")
+		).toContain("hello");
+	});
+
+	it("still errors when the custom build command leaves the assets directory missing", async ({
+		expect,
+	}) => {
+		await seed({
+			"cloudflare.config.ts": `export default {
+				worker: {
+					name: "cf-wrangler-assets-build-worker",
+					compatibilityDate: "2026-05-18",
+					entrypoint: "./src/index.js",
+				},
+			};`,
+			"wrangler.config.ts": `export default {
+				assetsDirectory: "dist/public",
+				build: { command: "echo built" },
+			};`,
+			"src/index.js": `export default {
+				async fetch() { return new Response("hello"); }
+			};`,
+		});
+
+		await expect(runCfWranglerBuild({})).rejects.toThrow(
+			/"assets\.directory" field in your configuration file does not exist/
+		);
+	});
 });
